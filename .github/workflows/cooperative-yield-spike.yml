@@ -1,0 +1,72 @@
+name: DSH cooperative-yield spike
+
+on:
+  push:
+    branches:
+      - spike/cooperative-yield-*
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  spike:
+    name: fresh Ubuntu runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout spike fixture
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned DeepSeek Harness
+        uses: actions/checkout@v4
+        with:
+          repository: deepseek-ai/deepseek-harness
+          ref: b150a551b8d465e31e418e1b2eaf5e79bbb7d28e
+          path: dsh
+          fetch-depth: 1
+
+      - name: Set pinned Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.11.1
+          cache: ''
+
+      - name: Install pinned pnpm and print pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          corepack enable
+          corepack prepare pnpm@11.7.0 --activate
+          node --version
+          pnpm --version
+          git -C dsh rev-parse HEAD
+          node -e "const fs=require('node:fs'); for (const f of ['package.json','packages/core/agent/package.json','packages/core/agent-loop/package.json','packages/llm/llm/package.json']) { const p=JSON.parse(fs.readFileSync('dsh/'+f,'utf8')); console.log(f+': '+p.name+'@'+p.version) }"
+
+      - name: Fresh install of pinned Harness dependencies
+        working-directory: dsh
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+
+      - name: Install the external spike fixture into the pinned source tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp spike/cooperative-yield.spec.ts dsh/packages/core/agent-loop/tests/cooperative-yield.spike.spec.ts
+
+      - name: Run the three cooperative-yield experiments
+        working-directory: dsh
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm exec vitest run --no-file-parallelism packages/core/agent-loop/tests/cooperative-yield.spike.spec.ts 2>&1 | tee ../spike-trace.log
+
+      - name: Upload executed trace
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cooperative-yield-spike-trace
+          path: spike-trace.log
+          if-no-files-found: warn
