@@ -86,7 +86,7 @@ async function harness(adapter: MockAdapter): Promise<Context> {
 
 function observe(ctx: Context, agent: Agent, trace: TraceEntry[]): void {
   ctx.on('agent/status', ({ agent: subject, status }) => {
-    if (subject === agent) trace.push({ event: \`status:\${status}\` })
+    if (subject === agent) trace.push({ event: 'status:' + status })
   })
   ctx.on('agent/inbox/claimed', ({ agent: subject, message, turn }) => {
     if (subject === agent) trace.push({ event: 'inbox/claimed', turn, texts: [textOf(message)] })
@@ -125,7 +125,7 @@ function assertUniquePending(agent: Agent): void {
 function report(label: string, trace: TraceEntry[]): void {
   // This is intentionally emitted by the executed fixture. GitHub Actions
   // captures it in the job log and in spike-trace.log.
-  console.log(\`DSH_SPIKE_TRACE \${label} \${JSON.stringify(trace)}\`)
+  console.log('DSH_SPIKE_TRACE ' + label + ' ' + JSON.stringify(trace))
 }
 
 function installStepFourFixture(
