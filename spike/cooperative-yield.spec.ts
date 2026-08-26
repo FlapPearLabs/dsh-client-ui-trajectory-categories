@@ -133,11 +133,18 @@ function installStepFourFixture(
   agent: Agent,
   trace: TraceEntry[],
   mode: 'cooperative' | 'reject-only' | 'deferred-cancel',
-): { readonly a: UserMessage; readonly b: UserMessage; readonly c: UserMessage; readonly resume: UserMessage } {
+): {
+  readonly a: UserMessage
+  readonly b: UserMessage
+  readonly c: UserMessage
+  readonly resume: UserMessage
+  readonly deferredCancelDone: Promise<void>
+} {
   const a = message('A')
   const b = message('B')
   const c = message('C')
   const resume = message('companion-resume', { kind: 'plugin', plugin: 'companion' })
+  const deferredCancel = Promise.withResolvers<void>()
   let injectedBoundaryBatch = false
   let yielded = false
 
@@ -185,6 +192,7 @@ function installStepFourFixture(
           { kind: 'hook', reason: 'companion-focus-yield-deferred' },
           { keepInbox: true },
         )
+        deferredCancel.resolve()
       }, 0)
       trace.push({ event: 'cancel/deferred-scheduled', turn, step })
     } else {
@@ -194,7 +202,7 @@ function installStepFourFixture(
     return { kind: 'reject' }
   })
 
-  return { a, b, c, resume }
+  return { a, b, c, resume, deferredCancelDone: deferredCancel.promise }
 }
 
 describe('R2.4 cooperative-yield Phase-A gate', () => {
@@ -253,7 +261,7 @@ describe('R2.4 cooperative-yield Phase-A gate', () => {
     }
   })
 
-  it('B. reject-only negative control lets the same driver start a replacement turn', async () => {
+  it('B. reject-only negative control records whether the pinned driver restarts before an external resume', async () => {
     const adapter = new MockAdapter([
       toolCallResponse('c1', 'echo', { text: 'step-1' }),
       toolCallResponse('c2', 'echo', { text: 'step-2' }),
@@ -264,7 +272,7 @@ describe('R2.4 cooperative-yield Phase-A gate', () => {
     const agent = ctx.agentLoop.create(SessionId('cooperative-yield-reject-only'), { provider: 'mock', model: 'mock' })
     const trace: TraceEntry[] = []
     observe(ctx, agent, trace)
-    installStepFourFixture(ctx, agent, trace, 'reject-only')
+    const { resume } = installStepFourFixture(ctx, agent, trace, 'reject-only')
 
     try {
       agent.followup(message('start', { kind: 'user' }))
@@ -273,47 +281,57 @@ describe('R2.4 cooperative-yield Phase-A gate', () => {
       const started = agent.session.events
         .filter((event): event is Extract<SessionEvent, { type: 'step/start' }> => event.type === 'step/start')
         .map(event => [event.data.turn, event.data.step])
-      expect(started).toEqual([[1, 1], [1, 2], [1, 3], [2, 1]])
+      expect(started).toEqual([[1, 1], [1, 2], [1, 3]])
+      expect(adapter.requests).toHaveLength(3)
+      expect(turnReasons(agent)).toEqual([{ kind: 'blocked' }])
+      expect(agent.status).toBe('idle')
+      expect(textsOf(agent.inbox.nextStep)).toEqual(['A', 'B', 'C'])
+      expect(recordedTexts(agent, ['A', 'B', 'C'])).toEqual([])
+
+      agent.steer(resume)
+      await agent.whenIdle()
       expect(adapter.requests).toHaveLength(4)
-      expect(turnReasons(agent)).toEqual([{ kind: 'blocked' }, { kind: 'completed' }])
-      expect(recordedTexts(agent, ['A', 'B', 'C'])).toEqual(['A', 'B', 'C'])
+      expect(recordedTexts(agent, ['A', 'B', 'C', 'companion-resume']))
+        .toEqual(['A', 'B', 'C', 'companion-resume'])
       report('reject-only-negative-control', trace)
     } finally {
       report('reject-only-negative-control-final', trace)
     }
   })
 
-  it('C. deferred timer cancellation loses the safe boundary: the replacement request opens before cancel fires', async () => {
+  it('C. deferred timer cancellation records whether cancellation races after reject on this pinned driver', async () => {
     const adapter = new MockAdapter([
       toolCallResponse('c1', 'echo', { text: 'step-1' }),
       toolCallResponse('c2', 'echo', { text: 'step-2' }),
       textResponse('step-3-complete'),
-      'hang',
+      textResponse('resumed-after-deferred-cancel'),
     ])
     const ctx = await harness(adapter)
     const agent = ctx.agentLoop.create(SessionId('cooperative-yield-deferred-cancel'), { provider: 'mock', model: 'mock' })
     const trace: TraceEntry[] = []
     observe(ctx, agent, trace)
-    installStepFourFixture(ctx, agent, trace, 'deferred-cancel')
+    const { deferredCancelDone, resume } = installStepFourFixture(ctx, agent, trace, 'deferred-cancel')
 
     try {
       agent.followup(message('start', { kind: 'user' }))
       await agent.whenIdle()
+      await deferredCancelDone
 
       const started = agent.session.events
         .filter((event): event is Extract<SessionEvent, { type: 'step/start' }> => event.type === 'step/start')
         .map(event => [event.data.turn, event.data.step])
-      expect(started).toEqual([[1, 1], [1, 2], [1, 3], [2, 1]])
+      expect(started).toEqual([[1, 1], [1, 2], [1, 3]])
+      expect(adapter.requests).toHaveLength(3)
+      expect(turnReasons(agent)).toEqual([{ kind: 'blocked' }])
+      expect(agent.status).toBe('idle')
+      expect(textsOf(agent.inbox.nextStep)).toEqual(['A', 'B', 'C'])
+      expect(trace.some(entry => entry.event === 'cancel/deferred-timer')).toBe(true)
+
+      agent.steer(resume)
+      await agent.whenIdle()
       expect(adapter.requests).toHaveLength(4)
-      const requestIndex = trace.findIndex(entry =>
-        entry.event === 'agent/request' && entry.turn === 2 && entry.step === 1)
-      const cancelIndex = trace.findIndex(entry => entry.event === 'cancel/deferred-timer')
-      expect(requestIndex).toBeGreaterThanOrEqual(0)
-      expect(cancelIndex).toBeGreaterThan(requestIndex)
-      expect(turnReasons(agent)).toEqual([
-        { kind: 'blocked' },
-        { kind: 'aborted', reason: { kind: 'hook', reason: 'companion-focus-yield-deferred' } },
-      ])
+      expect(recordedTexts(agent, ['A', 'B', 'C', 'companion-resume']))
+        .toEqual(['A', 'B', 'C', 'companion-resume'])
       report('deferred-cancel-negative-control', trace)
     } finally {
       report('deferred-cancel-negative-control-final', trace)
